@@ -2,15 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+
 import 'package:chatbotapp/apis/gemini_client.dart';
 import 'package:chatbotapp/models/chat_document.dart';
 import 'package:chatbotapp/models/chat_image.dart';
 import 'package:chatbotapp/models/chat_mode.dart';
 import 'package:chatbotapp/models/message.dart';
+import 'package:chatbotapp/models/reply_report.dart';
 import 'package:chatbotapp/utilities/chat_error_formatter.dart';
-import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 
 void main() {
   test('decodes split SSE frames, discards thoughts, and preserves text whitespace', () async {
@@ -89,6 +91,52 @@ void main() {
     expect(chunks.map((chunk) => chunk.text).join(), 'Hello 世界');
     expect(chunks.last.truncated, isTrue);
     expect(chunks.last.finished, isTrue);
+  });
+
+  test('reads trailing usage after the last answer frame and closes a lingering stream', () async {
+    var cancelled = false;
+    final stream = StreamController<List<int>>(
+      onCancel: () => cancelled = true,
+    );
+    final gemini = GeminiClient(
+      httpClient: MockClient.streaming(
+        (_, _) async => http.StreamedResponse(stream.stream, 200),
+      ),
+    );
+    addTearDown(gemini.close);
+    addTearDown(stream.close);
+    final result = gemini
+        .streamReply(
+          apiKey: 'test-key',
+          mode: ChatMode.general,
+          turns: const [GeminiTurn(Role.user, 'Hello')],
+          abort: Completer<void>().future,
+        )
+        .toList();
+
+    stream.add(
+      utf8.encode(
+        'data: {"candidates":[{"content":{"parts":[{"text":"Done"}]},'
+        '"finishReason":"STOP"}]}\n\n'
+        'data: {"modelVersion":"gemini-test-02","usageMetadata":'
+        '{"candidatesTokenCount":4,"totalTokenCount":14}}\n\n',
+      ),
+    );
+
+    final chunks = await result.timeout(const Duration(seconds: 3));
+    expect(chunks.map((chunk) => chunk.text).join(), 'Done');
+    expect(
+      chunks.any((chunk) => chunk.modelVersion == 'gemini-test-02'),
+      isTrue,
+    );
+    expect(
+      chunks
+          .map((chunk) => chunk.tokens)
+          .firstWhere((tokens) => tokens.isNotEmpty),
+      {ReplyTokenMetric.output: 4, ReplyTokenMetric.total: 14},
+    );
+    expect(chunks.last.finished, isTrue);
+    expect(cancelled, isTrue);
   });
 
   test('rejects mislabeled PDFs and unreadable text files', () {

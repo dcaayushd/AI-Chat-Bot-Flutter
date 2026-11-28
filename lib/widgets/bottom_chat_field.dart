@@ -10,6 +10,8 @@ import 'package:chatbotapp/utilities/animated_dialog.dart';
 import 'package:chatbotapp/utilities/app_motion.dart';
 import 'package:chatbotapp/utilities/app_snackbar.dart';
 import 'package:chatbotapp/utilities/chat_error_formatter.dart';
+import 'package:chatbotapp/widgets/chat/prompt_library_dialog.dart';
+import 'package:chatbotapp/widgets/chat/source_link_controls.dart';
 import 'package:chatbotapp/widgets/chat_attachments.dart';
 import 'package:file_selector/file_selector.dart' as files;
 import 'package:flutter/foundation.dart';
@@ -18,7 +20,7 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
-enum _AttachmentSource { photos, camera, documents }
+enum _AttachmentSource { photos, camera, documents, links }
 
 class BottomChatField extends StatefulWidget {
   const BottomChatField({
@@ -47,6 +49,7 @@ class BottomChatFieldState extends State<BottomChatField> {
   final _focus = FocusNode();
   final _picker = ImagePicker();
   List<ChatAttachment> _attachments = const [];
+  List<String> _sourceLinks = const [];
   late final ChatProvider _chat;
   late final VoiceInputProvider _voice;
   String _recordedText = '';
@@ -77,6 +80,7 @@ class BottomChatFieldState extends State<BottomChatField> {
     if (widget.conversationVersion != oldWidget.conversationVersion) {
       _acceptVoice = false;
       _attachments = const [];
+      _sourceLinks = const [];
       _restoreDraftText();
       if (_voice.isListening || _voice.isStarting) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -131,6 +135,18 @@ class BottomChatFieldState extends State<BottomChatField> {
     _focus.requestFocus();
   }
 
+  Future<void> _openPromptLibrary() async {
+    final version = widget.conversationVersion;
+    final prompt = await showDialog<String>(
+      context: context,
+      builder: (context) => PromptLibraryDialog(draft: _text.text),
+    );
+    if (!mounted || prompt == null || _chat.conversationVersion != version) {
+      return;
+    }
+    await useDraft(prompt);
+  }
+
   void cancelDictation() {
     _acceptVoice = false;
     if (_voice.isListening || _voice.isStarting) {
@@ -147,9 +163,13 @@ class BottomChatFieldState extends State<BottomChatField> {
     super.dispose();
   }
 
-  bool get hasDraft => _text.text.trim().isNotEmpty || _attachments.isNotEmpty;
+  bool get hasDraft =>
+      _text.text.trim().isNotEmpty ||
+      _attachments.isNotEmpty ||
+      _sourceLinks.isNotEmpty;
   bool get hasVolatileDraft =>
       _attachments.isNotEmpty ||
+      _sourceLinks.isNotEmpty ||
       ((_privateDraft || _chat.historyOff) && _text.text.trim().isNotEmpty);
 
   Future<void> _submit() async {
@@ -161,6 +181,7 @@ class BottomChatFieldState extends State<BottomChatField> {
     _submitting = true;
     TextEditingValue? draft;
     List<ChatAttachment>? attachments;
+    List<String>? links;
     var wasPrivate = false;
     try {
       if (_voice.isStarting) {
@@ -175,12 +196,17 @@ class BottomChatFieldState extends State<BottomChatField> {
       draft = _text.value;
       wasPrivate = _privateDraft;
       attachments = _attachments;
+      links = _sourceLinks;
       _text.clear();
-      setState(() => _attachments = const []);
+      setState(() {
+        _attachments = const [];
+        _sourceLinks = const [];
+      });
       final result = chat.send(
         draft.text,
         images: attachments.whereType<ChatImage>().toList(),
         documents: attachments.whereType<ChatDocument>().toList(),
+        sourceLinks: links,
       );
       if (enableHaptics) unawaited(HapticFeedback.lightImpact());
       await result;
@@ -190,9 +216,12 @@ class BottomChatFieldState extends State<BottomChatField> {
         _privateDraft = wasPrivate;
         _text.value = draft;
       }
-      if (attachments != null && _attachments.isEmpty) {
-        setState(() => _attachments = attachments!);
-      }
+      setState(() {
+        if (attachments != null && _attachments.isEmpty) {
+          _attachments = attachments;
+        }
+        if (links != null && _sourceLinks.isEmpty) _sourceLinks = links;
+      });
       showAppSnackBar(context, formatChatError(error), bottomOffset: 78);
     } finally {
       _submitting = false;
@@ -306,7 +335,6 @@ class BottomChatFieldState extends State<BottomChatField> {
     if (_picking) return;
     final version = widget.conversationVersion;
     final remaining = ChatAttachment.maxCount - _attachments.length;
-    if (remaining <= 0) return;
     setState(() => _picking = true);
     try {
       final platform = Theme.of(context).platform;
@@ -314,26 +342,37 @@ class BottomChatFieldState extends State<BottomChatField> {
         context: context,
         title: 'Add attachment',
         actions: [
-          const AdaptiveSheetAction(
-            label: 'Photos',
-            value: _AttachmentSource.photos,
-          ),
-          if (!kIsWeb &&
+          if (remaining > 0)
+            const AdaptiveSheetAction(
+              label: 'Photos',
+              value: _AttachmentSource.photos,
+            ),
+          if (remaining > 0 &&
+              !kIsWeb &&
               (platform == TargetPlatform.iOS ||
                   platform == TargetPlatform.android))
             const AdaptiveSheetAction(
               label: 'Camera',
               value: _AttachmentSource.camera,
             ),
-          if (_attachments.whereType<ChatDocument>().length <
-              ChatDocument.maxCount)
+          if (remaining > 0 &&
+              _attachments.whereType<ChatDocument>().length <
+                  ChatDocument.maxCount)
             const AdaptiveSheetAction(
               label: 'Documents',
               value: _AttachmentSource.documents,
             ),
+          const AdaptiveSheetAction(
+            label: 'Source links',
+            value: _AttachmentSource.links,
+          ),
         ],
       );
       if (!mounted || widget.conversationVersion != version || source == null) {
+        return;
+      }
+      if (source == _AttachmentSource.links) {
+        await _editSourceLinks();
         return;
       }
       final List<XFile> picked;
@@ -376,6 +415,18 @@ class BottomChatFieldState extends State<BottomChatField> {
     } finally {
       if (mounted) setState(() => _picking = false);
     }
+  }
+
+  Future<void> _editSourceLinks() async {
+    final version = widget.conversationVersion;
+    final links = await showDialog<List<String>>(
+      context: context,
+      builder: (context) => SourceLinksDialog(links: _sourceLinks),
+    );
+    if (!mounted || links == null || _chat.conversationVersion != version) {
+      return;
+    }
+    setState(() => _sourceLinks = links);
   }
 
   Future<void> _addFiles(
@@ -500,6 +551,29 @@ class BottomChatFieldState extends State<BottomChatField> {
                         _attachments = [..._attachments]..removeAt(index);
                       }),
               ),
+            if (_sourceLinks.isNotEmpty)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                  child: InputChip(
+                    avatar: const Icon(Icons.link_rounded, size: 18),
+                    label: Text(
+                      _sourceLinks.length == 1
+                          ? '1 source link'
+                          : '${_sourceLinks.length} source links',
+                    ),
+                    tooltip: 'Edit source links',
+                    deleteButtonTooltipMessage: 'Remove source links',
+                    onPressed: _picking || widget.isChangingConversation
+                        ? null
+                        : _editSourceLinks,
+                    onDeleted: _picking || widget.isChangingConversation
+                        ? null
+                        : () => setState(() => _sourceLinks = const []),
+                  ),
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
               child: Row(
@@ -507,13 +581,17 @@ class BottomChatFieldState extends State<BottomChatField> {
                 children: [
                   IconButton.filledTonal(
                     tooltip: 'Add attachment',
-                    onPressed:
-                        widget.isChangingConversation ||
-                            _picking ||
-                            _attachments.length >= ChatAttachment.maxCount
+                    onPressed: widget.isChangingConversation || _picking
                         ? null
                         : _pickAttachments,
                     icon: const Icon(Icons.attach_file_rounded),
+                  ),
+                  IconButton(
+                    tooltip: 'Prompt library',
+                    onPressed: widget.isChangingConversation || _picking
+                        ? null
+                        : _openPromptLibrary,
+                    icon: const Icon(Icons.library_books_outlined),
                   ),
                   Expanded(
                     child: Focus(

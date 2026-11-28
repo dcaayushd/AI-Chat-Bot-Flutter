@@ -86,10 +86,12 @@ class PromptEditorDialog extends StatefulWidget {
     super.key,
     required this.text,
     required this.maxLength,
+    this.retrievesLinks = false,
   });
 
   final String text;
   final int maxLength;
+  final bool retrievesLinks;
 
   @override
   State<PromptEditorDialog> createState() => _PromptEditorDialogState();
@@ -118,6 +120,8 @@ class _PromptEditorDialogState extends State<PromptEditorDialog> {
             const Text(
               'The new chat includes the messages and attachments through this prompt.',
             ),
+            if (widget.retrievesLinks)
+              const Text('Gemini can read this prompt’s source links again.'),
             const SizedBox(height: 14),
             TextField(
               controller: _text,

@@ -26,6 +26,12 @@ String transcriptAsMarkdown(String title, Iterable<Message> messages) {
       );
     }
     output.writeln(message.text);
+    if (message.sourceLinks.isNotEmpty) {
+      output.writeln('\nSource links\n');
+      for (final link in message.sourceLinks) {
+        output.writeln('- <$link>');
+      }
+    }
     output.writeln();
   }
   return output.toString().trimRight();

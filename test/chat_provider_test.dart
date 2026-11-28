@@ -15,6 +15,7 @@ import 'package:chatbotapp/models/chat_image.dart';
 import 'package:chatbotapp/models/chat_mode.dart';
 import 'package:chatbotapp/models/chat_options.dart';
 import 'package:chatbotapp/models/message.dart';
+import 'package:chatbotapp/models/reply_report.dart';
 import 'package:chatbotapp/providers/chat_provider.dart';
 import 'package:chatbotapp/utilities/chat_error_formatter.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -69,6 +70,137 @@ void main() {
     addTearDown(provider.dispose);
     return provider;
   }
+
+  test(
+    'enables URL Context for attached links and preserves them in copies',
+    () async {
+      const link = 'https://example.com/report.pdf';
+      final requests = <Map<String, dynamic>>[];
+      final chat = createChat(
+        MockClient((request) async {
+          requests.add(jsonDecode(request.body) as Map<String, dynamic>);
+          return http.Response(_event('Readout'), 200);
+        }),
+      );
+
+      await expectLater(
+        chat.send(
+          'Read this',
+          sourceLinks: ['https://user@example.com/report'],
+        ),
+        throwsA(isA<ChatException>()),
+      );
+      expect(chat.hasMessages, isFalse);
+      expect(requests, isEmpty);
+
+      await chat.send('', sourceLinks: ['$link#results', link]);
+      expect(chat.messages.first.sourceLinks, [link]);
+      expect(requests.single['tools'], [
+        {'urlContext': {}},
+      ]);
+      expect(jsonEncode(requests.single['contents']), contains(link));
+
+      final decoded = ChatArchive.decode(await chat.exportCurrentArchive());
+      expect(decoded.messages.first.sourceLinks, [link]);
+      expect(chat.exportCurrentChat(), contains('- <$link>'));
+
+      await chat.retryLastReply();
+      expect(requests.last['tools'], isNotNull);
+      await chat.branchFrom(chat.messages.last.messageId);
+      expect(chat.messages.first.sourceLinks, [link]);
+      await chat.send('What is in https://example.org/docs?');
+      expect(requests.last, isNot(contains('tools')));
+      expect(jsonEncode(requests.last['contents']), isNot(contains(link)));
+    },
+  );
+
+  test('keeps reported usage and source results with the matching reply version', () async {
+    const read = 'https://example.com/';
+    const denied = 'https://example.com/paywall';
+    const unreported = 'https://example.com/unreported';
+    var calls = 0;
+    final chat = createChat(
+      MockClient((request) async {
+        calls++;
+        expect(jsonDecode(request.body)['tools'], isNotNull);
+        final details = jsonEncode({
+          'modelVersion': 'gemini-test-$calls',
+          'candidates': [
+            {
+              'urlContextMetadata': {
+                'urlMetadata': [
+                  {
+                    'retrievedUrl': read,
+                    'urlRetrievalStatus': 'URL_RETRIEVAL_STATUS_SUCCESS',
+                  },
+                  {
+                    'retrievedUrl': denied,
+                    'urlRetrievalStatus': 'URL_RETRIEVAL_STATUS_PAYWALL',
+                  },
+                  {
+                    'retrievedUrl': 'file:///etc/hosts',
+                    'urlRetrievalStatus': 'URL_RETRIEVAL_STATUS_SUCCESS',
+                  },
+                ],
+              },
+            },
+          ],
+          'usageMetadata': {
+            'promptTokenCount': 9,
+            'totalTokenCount': 10 + calls,
+          },
+        });
+        return http.Response(
+          'data: {"usageMetadata":{"promptTokenCount":8}}\n\n'
+          '${_event('Part $calls', finish: calls == 1 ? 'MAX_TOKENS' : 'STOP')}'
+          'data: $details\n\n',
+          200,
+        );
+      }),
+    );
+
+    await chat.send(
+      'Compare the links',
+      sourceLinks: ['https://example.com', denied, unreported],
+    );
+    final initial = chat.messages.last.reports.single;
+    expect(initial.model, 'gemini-test-1');
+    expect(initial.tokens, {
+      ReplyTokenMetric.input: 9,
+      ReplyTokenMetric.total: 11,
+    });
+    expect(initial.sources.map((source) => source.status), [
+      SourceRetrievalStatus.retrieved,
+      SourceRetrievalStatus.paywalled,
+      SourceRetrievalStatus.unreported,
+    ]);
+
+    await chat.continueLastReply();
+    expect(chat.messages.last.reports.map((report) => report.model), [
+      'gemini-test-1',
+      'gemini-test-2',
+    ]);
+    expect(chat.messages.last.reports.last.tokens[ReplyTokenMetric.total], 12);
+    await chat.retryLastReply();
+    expect(chat.messages.last.reports.single.model, 'gemini-test-3');
+
+    final archive = ChatArchive.decode(await chat.exportCurrentArchive());
+    final exported = archive.messages.last;
+    expect(exported.reports.single.model, 'gemini-test-3');
+    expect(exported.previousReplies.first.reports.last.model, 'gemini-test-2');
+    expect(
+      exported.previousReplies.first.reports.first.sources.first.url,
+      read,
+    );
+
+    final original = chat.currentChatId;
+    await chat.newChat();
+    await chat.openChat(original);
+    final reply = chat.messages.last;
+    await chat.restoreReply(reply.messageId, reply.previousReplies.first);
+    expect(chat.messages.last.reports.last.model, 'gemini-test-2');
+    expect(calls, 3);
+  });
 
   test('exports and imports files, answer versions, options, and bookmarks independently', () async {
     var generationCount = 0;
@@ -811,6 +943,43 @@ void main() {
     );
     expect(saved.last.status, ReplyStatus.stopped);
   });
+
+  test(
+    'finishes the reply while its closing metadata is still arriving',
+    () async {
+      final incoming = StreamController<List<int>>();
+      final textFinished = Completer<void>();
+      final chat = createChat(
+        MockClient.streaming((_, _) async {
+          incoming.add(utf8.encode(_event('Complete answer')));
+          return http.StreamedResponse(incoming.stream, 200);
+        }),
+      );
+      chat.addListener(() {
+        if (!chat.canStop &&
+            chat.streamingReply?.text == 'Complete answer' &&
+            !textFinished.isCompleted) {
+          textFinished.complete();
+        }
+      });
+
+      final sending = chat.send('Prompt');
+      await textFinished.future.timeout(const Duration(seconds: 3));
+      expect(chat.isGenerating, isTrue);
+      chat.stopGeneration();
+      incoming.add(
+        utf8.encode('data: {"usageMetadata":{"totalTokenCount":12}}\n\n'),
+      );
+      await incoming.close();
+      await sending;
+
+      expect(chat.messages.last.status, ReplyStatus.complete);
+      expect(
+        chat.messages.last.reports.single.tokens[ReplyTokenMetric.total],
+        12,
+      );
+    },
+  );
 
   test('recovers readable turns beside damaged legacy entries and retains metadata', () async {
     const chatId = 'legacy-chat';

@@ -1,8 +1,9 @@
+import 'package:hive/hive.dart';
+
 import 'package:chatbotapp/constants/constants.dart';
 import 'package:chatbotapp/hive/chat_history.dart';
 import 'package:chatbotapp/hive/settings.dart';
 import 'package:chatbotapp/hive/user_model.dart';
-import 'package:hive/hive.dart';
 
 class Boxes {
   // get the chat history box

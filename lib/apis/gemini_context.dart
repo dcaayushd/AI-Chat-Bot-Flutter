@@ -18,6 +18,7 @@ class GeminiContext {
   final bool limited;
   final String projectReference;
   static const projectReferenceLabel = 'Project reference notes\n';
+  static const _sourceLinksLabel = '\n\nAttached source links\n';
 
   static Future<GeminiContext> build({
     required List<Message> messages,
@@ -42,12 +43,15 @@ class GeminiContext {
     for (var index = promptIndex; index >= first && !stopped(); index--) {
       final message = messages[index];
       final current = index == promptIndex;
-      if (message.text.length > remainingText) {
+      final text = current && message.sourceLinks.isNotEmpty
+          ? '${message.text}$_sourceLinksLabel${message.sourceLinks.join('\n')}'
+          : message.text;
+      if (text.length > remainingText) {
         if (current)
           throw const ChatException('This prompt exceeds the request budget.');
         break;
       }
-      remainingText -= message.text.length;
+      remainingText -= text.length;
       final attachments = <ChatAttachment>[];
       if (message.role == Role.user) {
         for (final reference in message.attachmentRefs) {
@@ -85,7 +89,7 @@ class GeminiContext {
           remainingText -= textLength;
         }
       }
-      turns.add(GeminiTurn(message.role, message.text, attachments));
+      turns.add(GeminiTurn(message.role, text, attachments));
       if (current && referenceNotes.isNotEmpty) {
         // The current prompt and its files have first claim on the context budget.
         final available = (remainingText - projectReferenceLabel.length)

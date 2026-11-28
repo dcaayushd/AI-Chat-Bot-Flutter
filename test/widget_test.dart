@@ -54,6 +54,7 @@ Future<void> _openWorkspaceStorage() async {
   await Hive.openLazyBox<Map>(Constants.chatImagesBox);
   await Hive.openBox<String>(Constants.chatDraftsBox);
   await Hive.openBox<Map>(Constants.chatProjectsBox);
+  await Hive.openBox<Map>(Constants.promptTemplatesBox);
 }
 
 Future<void> _tapAndWait(
@@ -253,106 +254,212 @@ void main() {
     expect(chat.hasSessionKey, isTrue);
   });
 
-  testWidgets('configures, continues, and restores a reply on a phone', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(390, 760);
+  testWidgets('creates and fills a reusable prompt on a phone', (tester) async {
+    tester.view.physicalSize = const Size(360, 740);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    final requests = <Map>[];
+    await tester.runAsync(_openWorkspaceStorage);
     final chat = ChatProvider(
-      gemini: GeminiClient(
-        httpClient: MockClient((request) async {
-          requests.add(jsonDecode(request.body) as Map);
-          final first = requests.length == 1;
-          final payload = jsonEncode({
-            'candidates': [
-              {
-                'content': {
-                  'parts': [
-                    {'text': first ? 'Part one' : ' and part two.'},
-                  ],
-                },
-                'finishReason': first ? 'MAX_TOKENS' : 'STOP',
-              },
-            ],
-          });
-          return http.Response('data: $payload\n\n', 200);
-        }),
-      ),
-      developmentKey: 'test-key',
+      developmentKey: '',
       shouldSaveHistory: () => false,
     );
     addTearDown(chat.dispose);
-    await tester.pumpWidget(_app(chat, themeMode: ThemeMode.dark));
-
-    Future<void> tapAndAwaitReply(Finder action) async {
-      await tester.runAsync(() async {
-        final done = Completer<void>();
-        var started = false;
-        void listen() {
-          if (chat.isGenerating) {
-            started = true;
-          } else if (started && !done.isCompleted) {
-            done.complete();
-          }
-        }
-
-        chat.addListener(listen);
-        try {
-          await tester.tap(action);
-          await done.future.timeout(const Duration(seconds: 5));
-        } finally {
-          chat.removeListener(listen);
-        }
-      });
-      await tester.pumpAndSettle();
-    }
-
-    await tester.tap(find.byTooltip('Chat options'));
+    await tester.pumpWidget(_app(chat));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Balanced'));
+
+    const unfilled = 'Write a release note for {{feature}}.';
+    await tester.enterText(find.byType(TextField), unfilled);
+    await tester.tap(find.byTooltip('Prompt library'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Concise').last);
+    await tester.tap(find.text('Save draft as template'));
     await tester.pumpAndSettle();
-    final instructions = find.descendant(
+    final editor = find.descendant(
       of: find.byType(AlertDialog),
       matching: find.byType(TextField),
     );
-    await tester.enterText(instructions, 'Use plain language.');
-    await tester.tap(find.text('Save options'));
+    await tester.enterText(editor.first, 'Release note');
+    expect(tester.widget<TextField>(editor.last).controller!.text, unfilled);
+    await tester.runAsync(() async {
+      final box = Hive.box<Map>(Constants.promptTemplatesBox);
+      final change = box.watch().first;
+      await tester.tap(find.text('Save template'));
+      await change.timeout(const Duration(seconds: 5));
+      await box.flush();
+    });
     await tester.pumpAndSettle();
-    expect(chat.options.length, ReplyLength.concise);
+    expect(find.text('Release note'), findsOneWidget);
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pumpAndSettle();
 
-    await tester.enterText(find.byType(TextField), 'Write two parts');
-    await tester.pump();
-    await tapAndAwaitReply(find.byTooltip('Send message'));
-    expect(
-      (requests.single['systemInstruction']['parts'] as List).map(
-        (part) => part['text'],
-      ),
-      contains('Use plain language.'),
-    );
-    expect(
-      requests.single['generationConfig']['maxOutputTokens'],
-      ReplyLength.concise.maxOutputTokens,
-    );
-    expect(chat.generationError, isNull);
-    expect(chat.messages.last.role, Role.assistant);
-    expect(chat.messages.last.status, ReplyStatus.truncated);
-    expect(chat.canContinueLastReply, isTrue);
-    await tapAndAwaitReply(find.text('Continue reply'));
-    expect(chat.messages.last.text, 'Part one and part two.');
-
-    await tester.tap(find.byTooltip('Reply versions'));
+    await tester.tap(find.byTooltip('Prompt library'));
     await tester.pumpAndSettle();
-    expect(find.text('Earlier reply 1'), findsOneWidget);
-    await tester.tap(find.text('Use this version'));
+    final search = find.descendant(
+      of: find.byType(Dialog),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(search, 'release note');
     await tester.pumpAndSettle();
-    expect(chat.messages.last.text, 'Part one');
-    expect(find.text('Continue reply'), findsOneWidget);
+    expect(find.text('Release checklist'), findsNothing);
+    await tester.tap(find.text('Release note'));
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(field, 'source links');
+    await tester.pumpAndSettle();
+    const filled = 'Write a release note for source links.';
+    expect(find.text(filled), findsOneWidget);
+    await tester.tap(find.text('Use in composer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Replace draft').last);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      filled,
+    );
+    expect(chat.hasMessages, isFalse);
   });
+
+  testWidgets(
+    'configures, inspects sources, continues, and restores a reply on a phone',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final requests = <Map>[];
+      const sourceUrl = 'https://example.com/notes.pdf';
+      final chat = ChatProvider(
+        gemini: GeminiClient(
+          httpClient: MockClient((request) async {
+            requests.add(jsonDecode(request.body) as Map);
+            final first = requests.length == 1;
+            final payload = jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {'text': first ? 'Part one' : ' and part two.'},
+                    ],
+                  },
+                  'finishReason': first ? 'MAX_TOKENS' : 'STOP',
+                  'urlContextMetadata': {
+                    'urlMetadata': [
+                      {
+                        'retrievedUrl': sourceUrl,
+                        'urlRetrievalStatus': 'URL_RETRIEVAL_STATUS_SUCCESS',
+                      },
+                    ],
+                  },
+                },
+              ],
+              'usageMetadata': {'totalTokenCount': 36},
+            });
+            return http.Response('data: $payload\n\n', 200);
+          }),
+        ),
+        developmentKey: 'test-key',
+        shouldSaveHistory: () => false,
+      );
+      addTearDown(chat.dispose);
+      await tester.pumpWidget(_app(chat, themeMode: ThemeMode.dark));
+
+      Future<void> tapAndAwaitReply(Finder action) async {
+        await tester.runAsync(() async {
+          final done = Completer<void>();
+          var started = false;
+          void listen() {
+            if (chat.isGenerating) {
+              started = true;
+            } else if (started && !done.isCompleted) {
+              done.complete();
+            }
+          }
+
+          chat.addListener(listen);
+          try {
+            await tester.tap(action);
+            await done.future.timeout(const Duration(seconds: 5));
+          } finally {
+            chat.removeListener(listen);
+          }
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await tester.tap(find.byTooltip('Chat options'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Balanced'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Concise').last);
+      await tester.pumpAndSettle();
+      final instructions = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(instructions, 'Use plain language.');
+      await tester.tap(find.text('Save options'));
+      await tester.pumpAndSettle();
+      expect(chat.options.length, ReplyLength.concise);
+
+      await tester.tap(find.byTooltip('Add attachment'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Source links'));
+      await tester.pumpAndSettle();
+      final links = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(links, 'file:///notes.pdf');
+      await tester.tap(find.text('Use links'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('without embedded credentials'),
+        findsOneWidget,
+      );
+      await tester.enterText(links, sourceUrl);
+      await tester.tap(find.text('Use links'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 source link'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), 'Write two parts');
+      await tester.pump();
+      await tapAndAwaitReply(find.byTooltip('Send message'));
+      expect(
+        (requests.single['systemInstruction']['parts'] as List).map(
+          (part) => part['text'],
+        ),
+        contains('Use plain language.'),
+      );
+      expect(
+        requests.single['generationConfig']['maxOutputTokens'],
+        ReplyLength.concise.maxOutputTokens,
+      );
+      expect(chat.generationError, isNull);
+      expect(chat.messages.last.role, Role.assistant);
+      expect(chat.messages.last.status, ReplyStatus.truncated);
+      expect(chat.canContinueLastReply, isTrue);
+      expect(requests.single['tools'], isNotNull);
+      await tester.tap(find.text('Sources and details'));
+      await tester.pumpAndSettle();
+      expect(find.text('Retrieved'), findsOneWidget);
+      expect(find.text('Total 36'), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      await tapAndAwaitReply(find.text('Continue reply'));
+      expect(chat.messages.last.text, 'Part one and part two.');
+
+      await tester.tap(find.byTooltip('Reply versions'));
+      await tester.pumpAndSettle();
+      expect(find.text('Earlier reply 1'), findsOneWidget);
+      await tester.tap(find.text('Use this version'));
+      await tester.pumpAndSettle();
+      expect(chat.messages.last.text, 'Part one');
+      expect(find.text('Continue reply'), findsOneWidget);
+    },
+  );
 
   testWidgets('searches, branches, and restores drafts in the workspace', (
     tester,

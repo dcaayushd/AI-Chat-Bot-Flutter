@@ -1,5 +1,6 @@
 import 'package:chatbotapp/models/message.dart';
 import 'package:chatbotapp/widgets/chat/assistant_response_content.dart';
+import 'package:chatbotapp/widgets/chat/reply_details_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 
 class ReplyVersionsDialog extends StatefulWidget {
@@ -66,6 +67,11 @@ class _ReplyVersionsDialogState extends State<ReplyVersionsDialog> {
               '${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(version.timeSent.toLocal()))} · $status',
               style: Theme.of(context).textTheme.labelMedium,
             ),
+            if (version.reports.isNotEmpty)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: ReplyDetailsButton(reports: version.reports),
+              ),
             const SizedBox(height: 14),
             AssistantResponseContent(
               key: ValueKey(_selected),

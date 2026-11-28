@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:chatbotapp/apis/gemini_client.dart';
 import 'package:chatbotapp/apis/gemini_config.dart';
 import 'package:chatbotapp/apis/gemini_context.dart';
+import 'package:chatbotapp/constants/constants.dart';
 import 'package:chatbotapp/hive/chat_draft_store.dart';
 import 'package:chatbotapp/hive/chat_history.dart';
 import 'package:chatbotapp/hive/chat_repository.dart';
@@ -17,6 +18,8 @@ import 'package:chatbotapp/models/chat_options.dart';
 import 'package:chatbotapp/models/chat_project.dart';
 import 'package:chatbotapp/models/message.dart';
 import 'package:chatbotapp/models/reply_bookmark.dart';
+import 'package:chatbotapp/models/reply_report.dart';
+import 'package:chatbotapp/models/source_links.dart';
 import 'package:chatbotapp/utilities/chat_error_formatter.dart';
 import 'package:chatbotapp/utilities/chat_transcript.dart';
 import 'package:flutter/foundation.dart';
@@ -35,7 +38,7 @@ class ChatProvider extends ChangeNotifier {
            ? GeminiConfig.developmentKey
            : (GeminiConfig.normalizeKey(developmentKey) ?? '');
 
-  static const maxPromptLength = 24000;
+  static const maxPromptLength = Constants.maxPromptLength;
   static const _maxContinuationLength = 12000;
   static const _streamUpdateInterval = Duration(milliseconds: 50);
   static const _uuid = Uuid();
@@ -208,11 +211,13 @@ class ChatProvider extends ChangeNotifier {
     String text, {
     List<ChatImage> images = const [],
     List<ChatDocument> documents = const [],
+    List<String> sourceLinks = const [],
   }) async {
     _checkReady();
     final prompt = _validatePrompt(text);
+    final links = SourceLinks.validate(sourceLinks);
     final attachments = <ChatAttachment>[...images, ...documents];
-    if (prompt.isEmpty && attachments.isEmpty) return;
+    if (prompt.isEmpty && attachments.isEmpty && links.isEmpty) return;
     if (attachments.length > ChatAttachment.maxCount ||
         documents.length > ChatDocument.maxCount ||
         attachments.fold(0, (total, file) => total + file.bytes.length) >
@@ -236,12 +241,21 @@ class ChatProvider extends ChangeNotifier {
         chatId: _chatId,
         role: Role.user,
         text: prompt.isEmpty
-            ? (documents.isEmpty
-                  ? 'Describe the attached images.'
-                  : 'Summarize the attached files.')
+            ? switch ((
+                attachments.isNotEmpty,
+                documents.isNotEmpty,
+                links.isNotEmpty,
+              )) {
+                (true, _, true) =>
+                  'Summarize the attached files and source links.',
+                (false, _, true) => 'Summarize the attached source links.',
+                (_, true, _) => 'Summarize the attached files.',
+                _ => 'Describe the attached images.',
+              }
             : prompt,
         imagesUrls: imageKeys,
         documentRefs: documentKeys,
+        sourceLinks: links,
         timeSent: DateTime.now(),
       ),
     );
@@ -363,6 +377,14 @@ class ChatProvider extends ChangeNotifier {
     final mode = _mode;
     final options = _options;
     final project = currentProject;
+    final links = _messages[promptIndex].sourceLinks;
+    final sources = {
+      for (final url in links)
+        url: SourceRetrieval(url, SourceRetrievalStatus.unreported),
+    };
+    final tokens = <ReplyTokenMetric, int>{};
+    final elapsed = Stopwatch();
+    var model = ReplyReport.readModel(_gemini.model) ?? 'Gemini';
     _notify();
 
     var status = ReplyStatus.complete;
@@ -395,6 +417,7 @@ class ChatProvider extends ChangeNotifier {
         reply.contextLimited =
             context.limited || tailStart > 0 || reply.draft!.contextLimited;
         if (!reply.stopped) {
+          elapsed.start();
           final iterator = StreamIterator<GeminiChunk>(
             _gemini.streamReply(
               apiKey: key,
@@ -404,16 +427,29 @@ class ChatProvider extends ChangeNotifier {
               options: options,
               projectInstructions: project?.instructions ?? '',
               projectReference: context.projectReference,
+              useUrlContext: links.isNotEmpty,
             ),
           );
           reply.iterator = iterator;
           while (await iterator.moveNext() && !reply.stopped) {
             final chunk = iterator.current;
+            model = chunk.modelVersion ?? model;
+            // Streaming usage snapshots contain cumulative counts for this request.
+            tokens.addAll(chunk.tokens);
+            for (final source in chunk.sources) {
+              if (sources.containsKey(source.url) ||
+                  sources.length < ReplyReport.maxSources) {
+                sources[source.url] = source;
+              }
+            }
             if (chunk.truncated) status = ReplyStatus.truncated;
+            final finishedTextNow = chunk.textFinished && !reply.textFinished;
+            if (finishedTextNow) reply.textFinished = true;
             if (chunk.text.isNotEmpty) {
               reply.delta.write(chunk.text);
               _publishChunk(reply);
             }
+            if (finishedTextNow) _notify();
             if (chunk.finished) break;
           }
         }
@@ -432,6 +468,7 @@ class ChatProvider extends ChangeNotifier {
       status = reply.stopped ? ReplyStatus.stopped : ReplyStatus.interrupted;
       if (!reply.stopped) _generationError = formatChatError(error);
     } finally {
+      elapsed.stop();
       reply.settling = true;
       reply.cancelTimer();
       reply.abortRequest();
@@ -450,6 +487,15 @@ class ChatProvider extends ChangeNotifier {
             text: reply.fullText,
             status: status,
             contextLimited: reply.contextLimited,
+            reports: [
+              if (continuing) ...previous!.reports,
+              ReplyReport(
+                model: model,
+                elapsedMilliseconds: elapsed.elapsedMilliseconds,
+                tokens: tokens,
+                sources: sources.values,
+              ),
+            ],
           );
           final answer = previous?.selectRevision(outcome.revision) ?? outcome;
           if (previous == null) {
@@ -794,9 +840,10 @@ class _Reply {
   StreamIterator<GeminiChunk>? iterator;
   bool stopped = false;
   bool settling = false;
+  bool textFinished = false;
 
   String get fullText => '$prefix$delta';
-  bool get canStop => !stopped && !settling;
+  bool get canStop => !stopped && !settling && !textFinished;
 
   void stop() {
     if (!canStop) return;

@@ -1,4 +1,5 @@
 import 'package:chatbotapp/models/message.dart';
+import 'package:chatbotapp/widgets/chat/source_link_controls.dart';
 import 'package:chatbotapp/widgets/chat_attachments.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -43,6 +44,8 @@ class MyMessageWidget extends StatelessWidget {
               children: [
                 if (message.attachmentRefs.isNotEmpty)
                   ChatAttachments.saved(message: message),
+                if (message.sourceLinks.isNotEmpty)
+                  MessageSourceLinks(links: message.sourceLinks),
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [

@@ -1,6 +1,7 @@
 import 'package:chatbotapp/models/message.dart';
 import 'package:chatbotapp/utilities/app_snackbar.dart';
 import 'package:chatbotapp/widgets/chat/assistant_response_content.dart';
+import 'package:chatbotapp/widgets/chat/reply_details_dialog.dart';
 import 'package:chatbotapp/widgets/chat/reply_versions_dialog.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -113,6 +114,8 @@ class AssistantMessageWidget extends StatelessWidget {
                     padding: const EdgeInsets.only(top: 4),
                     child: Wrap(
                       children: [
+                        if (message.reports.isNotEmpty)
+                          ReplyDetailsButton(reports: message.reports),
                         if (onContinue != null)
                           TextButton.icon(
                             onPressed: onContinue,

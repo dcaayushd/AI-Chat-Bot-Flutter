@@ -38,6 +38,7 @@ class ChatRepository {
       Hive.openLazyBox<Map>(Constants.chatImagesBox),
       Hive.openBox<String>(Constants.chatDraftsBox),
       Hive.openBox<Map>(Constants.chatProjectsBox),
+      Hive.openBox<Map>(Constants.promptTemplatesBox),
     ]);
   }
 

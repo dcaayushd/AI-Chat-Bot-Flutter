@@ -271,6 +271,7 @@ class _ChatScreenState extends State<ChatScreen> {
       builder: (context) => PromptEditorDialog(
         text: message.text,
         maxLength: ChatProvider.maxPromptLength,
+        retrievesLinks: message.sourceLinks.isNotEmpty,
       ),
     );
     if (!mounted || prompt == null || version != chat.conversationVersion)
